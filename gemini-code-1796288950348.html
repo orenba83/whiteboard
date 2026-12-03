@@ -1,3 +1,6 @@
+
+gemini-code-1796288950348.html
+100%
 <!DOCTYPE html>
 <html lang="he" dir="rtl">
 <head>
@@ -370,64 +373,134 @@
       }, 3000);
     }
 
-    // --- Realtime PubSub Sync (MQTT WebSockets) ---
+    // --- Realtime PubSub Sync (multi-transport: MQTT brokers + ntfy.sh over 443) ---
+    // All transports run in parallel. Every message is sent on all connected transports
+    // and de-duplicated on receive, so users on different networks still see each other.
     const topicPrefix = `shared_wb_${roomId}/`;
-    const BROKERS = [
+    const MQTT_BROKERS = [
       'wss://broker.emqx.io:8084/mqtt',
       'wss://broker.hivemq.com:8884/mqtt'
     ];
-    let brokerIndex = 0;
-    let mqttClient = null;
+    // ntfy.sh works over standard HTTPS/WSS port 443 (passes most corporate firewalls).
+    // Free tier limits: ~60 message burst then 1 per 5 sec, 4KB per message.
+    const NTFY_BASE = 'https://ntfy.sh';
+    const NTFY_TOPIC = 'wbshare_' + String(roomId).replace(/[^A-Za-z0-9_-]/g, '_');
+    const NTFY_SKIP = new Set(['cursor', 'draw_move']); // too chatty for the ntfy rate limit
+    const NTFY_MAX_BYTES = 3900;
+
+    const transports = []; // {name, connected, send(subTopic, json)}
+    const seenMsgIds = new Set();
+
+    function updateConnStatus() {
+      const up = transports.filter(t => t.connected).map(t => t.name);
+      if (up.length) {
+        connStatus.innerText = 'מחובר בזמן אמת';
+        connStatus.title = 'Transports: ' + up.join(', ');
+        connDot.className = 'w-2 h-2 rounded-full bg-emerald-500';
+      } else {
+        connStatus.innerText = 'מנותק';
+        connDot.className = 'w-2 h-2 rounded-full bg-rose-500';
+      }
+    }
+
+    function onTransportUp() {
+      updateConnStatus();
+      broadcast('presence', { userId: myId, name: myName, color: myColor, type: 'join' });
+      broadcast('req_sync', { userId: myId });
+    }
+
+    function receiveRemote(subTopic, data) {
+      if (!data || data.userId === myId) return; // Skip own messages
+      if (data._mid) {
+        if (seenMsgIds.has(data._mid)) return; // already received via another transport
+        seenMsgIds.add(data._mid);
+        if (seenMsgIds.size > 5000) seenMsgIds.delete(seenMsgIds.values().next().value);
+      }
+      try { handleRemoteMessage(subTopic, data); }
+      catch (e) { console.error('Failed to handle message:', e); }
+    }
+
+    function startMqtt(url) {
+      const t = { name: 'mqtt:' + url, connected: false, send() {} };
+      transports.push(t);
+      const client = mqtt.connect(url, {
+        clientId: myId + '_' + Math.random().toString(16).substring(2, 6),
+        clean: true,
+        connectTimeout: 5000,
+        reconnectPeriod: 5000
+      });
+      t.send = (subTopic, json) => { if (client.connected) client.publish(topicPrefix + subTopic, json); };
+      client.on('connect', () => {
+        t.connected = true;
+        client.subscribe(topicPrefix + '#');
+        onTransportUp();
+      });
+      client.on('error', (err) => { console.warn('MQTT error (' + url + '):', err && err.message); });
+      client.on('close', () => { t.connected = false; updateConnStatus(); });
+      client.on('message', (topic, payload) => {
+        try {
+          receiveRemote(topic.replace(topicPrefix, ''), JSON.parse(payload.toString()));
+        } catch (e) { console.error('Failed to parse message:', e); }
+      });
+    }
+
+    function startNtfy() {
+      const t = { name: 'ntfy.sh:443', connected: false, send() {} };
+      transports.push(t);
+      const queue = [];
+      let draining = false;
+      async function drain() {
+        if (draining) return;
+        draining = true;
+        while (queue.length) {
+          const body = queue.shift();
+          try {
+            const r = await fetch(NTFY_BASE + '/' + NTFY_TOPIC, { method: 'POST', body });
+            if (r.status === 429) { queue.unshift(body); await new Promise(res => setTimeout(res, 5000)); continue; }
+          } catch (e) { /* network error: drop message */ }
+          await new Promise(res => setTimeout(res, queue.length > 20 ? 300 : 1000));
+        }
+        draining = false;
+      }
+      t.send = (subTopic, json) => {
+        if (!t.connected || NTFY_SKIP.has(subTopic)) return;
+        const body = JSON.stringify({ s: subTopic, d: json });
+        if (body.length > NTFY_MAX_BYTES) return; // too large for ntfy (e.g. full-board sync)
+        if (queue.length > 50) queue.shift();
+        queue.push(body);
+        drain();
+      };
+      function open() {
+        let ws;
+        try { ws = new WebSocket('wss://ntfy.sh/' + NTFY_TOPIC + '/ws'); } catch (e) { setTimeout(open, 10000); return; }
+        ws.onopen = () => { t.connected = true; onTransportUp(); };
+        ws.onmessage = (ev) => {
+          try {
+            const m = JSON.parse(ev.data);
+            if (m.event !== 'message') return;
+            const env = JSON.parse(m.message);
+            receiveRemote(env.s, JSON.parse(env.d));
+          } catch (e) { /* ignore non-wb messages */ }
+        };
+        ws.onclose = () => { t.connected = false; updateConnStatus(); setTimeout(open, 5000); };
+        ws.onerror = () => { try { ws.close(); } catch (e) {} };
+      }
+      open();
+    }
 
     function connectMQTT() {
       connStatus.innerText = 'מתחבר לרשת...';
       connDot.className = 'w-2 h-2 rounded-full bg-amber-500 animate-pulse';
-
-      mqttClient = mqtt.connect(BROKERS[brokerIndex], {
-        clientId: myId + '_' + Math.random().toString(16).substring(2, 6),
-        clean: true,
-        connectTimeout: 5000,
-        reconnectPeriod: 3000
-      });
-
-      mqttClient.on('connect', () => {
-        connStatus.innerText = 'מחובר בזמן אמת';
-        connDot.className = 'w-2 h-2 rounded-full bg-emerald-500';
-        
-        mqttClient.subscribe(topicPrefix + '#');
-
-        // Broadcast Presence & Request state sync from existing peers
-        broadcast('presence', { userId: myId, name: myName, color: myColor, type: 'join' });
-        broadcast('req_sync', { userId: myId });
-      });
-
-      mqttClient.on('error', (err) => {
-        console.error('MQTT Error:', err);
-      });
-
-      mqttClient.on('close', () => {
-        connStatus.innerText = 'מנותק';
-        connDot.className = 'w-2 h-2 rounded-full bg-rose-500';
-      });
-
-      mqttClient.on('message', (topic, payload) => {
-        try {
-          const subTopic = topic.replace(topicPrefix, '');
-          const data = JSON.parse(payload.toString());
-          if (data.userId === myId) return; // Skip own messages
-
-          handleRemoteMessage(subTopic, data);
-        } catch (e) {
-          console.error('Failed to parse message:', e);
-        }
-      });
+      startNtfy();
+      MQTT_BROKERS.forEach(startMqtt);
     }
 
     function broadcast(subTopic, data) {
-      if (mqttClient && mqttClient.connected) {
-        mqttClient.publish(topicPrefix + subTopic, JSON.stringify(data));
-      }
+      data._mid = myId + '_' + (++msgCounter) + '_' + Date.now().toString(36);
+      const json = JSON.stringify(data);
+      transports.forEach(t => { if (t.connected) t.send(subTopic, json); });
     }
+    let msgCounter = 0;
 
     // --- Message Dispatcher ---
     function handleRemoteMessage(subTopic, data) {
